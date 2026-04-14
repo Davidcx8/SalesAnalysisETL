@@ -28,18 +28,9 @@ namespace SalesAnalysisETL.WorkerServiceDW
                 try
                 {
                     using var scope = _scopeFactory.CreateScope();
-                    var extractionService = scope.ServiceProvider.GetRequiredService<IExtractionService>();
+                    var etlOrchestrationService = scope.ServiceProvider.GetRequiredService<IEtlOrchestrationService>();
 
-                    var extractionResult = await extractionService.ExtractAsync(stoppingToken);
-
-                    _logger.LogInformation(
-                        "Extracción completada en {ExecutedAtUtc}. Orders: {Orders}, OrderDetails: {OrderDetails}, Customers: {Customers}, Products: {Products}, HistoricalSales: {HistoricalSales}",
-                        extractionResult.ExecutedAtUtc,
-                        extractionResult.Orders.Count,
-                        extractionResult.OrderDetails.Count,
-                        extractionResult.Customers.Count,
-                        extractionResult.Products.Count,
-                        extractionResult.HistoricalSales.Count);
+                    await etlOrchestrationService.RunOnceAsync(stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -47,7 +38,7 @@ namespace SalesAnalysisETL.WorkerServiceDW
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Error durante el proceso de extracción ETL.");
+                    _logger.LogError(ex, "Error durante el proceso ETL.");
                 }
 
                 var delaySeconds = Math.Max(1, _workerOptions.RunIntervalSeconds);

@@ -6,6 +6,7 @@ using SalesAnalysisETL.Application.Repositories;
 using SalesAnalysisETL.Persistence.Repositories.API;
 using SalesAnalysisETL.Persistence.Repositories.CSV;
 using SalesAnalysisETL.Persistence.Repositories.DB;
+using SalesAnalysisETL.Persistence.Repositories.DW;
 
 namespace SalesAnalysisETL.Persistence;
 
@@ -15,6 +16,7 @@ public static class DependencyInjection
     {
         services.AddScoped<ICsvSourceRepository, CsvSourceRepository>();
         services.AddScoped<IDbSourceRepository, DbSourceRepository>();
+        services.AddScoped<IDwRepository, DwRepository>();
 
         services.AddHttpClient<IApiSourceRepository, ApiSourceRepository>((sp, client) =>
         {
