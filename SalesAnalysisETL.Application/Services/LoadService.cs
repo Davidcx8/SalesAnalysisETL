@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using SalesAnalysisETL.Application.DTOs.Transformation;
 using SalesAnalysisETL.Application.Interfaces;
@@ -18,8 +19,12 @@ public sealed class LoadService : ILoadService
 
     public async Task LoadAsync(TransformedSnapshotDto transformedSnapshot, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Iniciando carga al Data Warehouse.");
+        var stopwatch = Stopwatch.StartNew();
+
+        _logger.LogInformation("Iniciando carga al Data Warehouse (full refresh). Registros de hechos a procesar: {FactsCount}", transformedSnapshot.SalesFacts.Count);
         await _dwRepository.LoadTransformedDataAsync(transformedSnapshot, cancellationToken);
-        _logger.LogInformation("Carga al Data Warehouse finalizada.");
+
+        stopwatch.Stop();
+        _logger.LogInformation("Carga al Data Warehouse finalizada en {ElapsedMs} ms.", stopwatch.ElapsedMilliseconds);
     }
 }

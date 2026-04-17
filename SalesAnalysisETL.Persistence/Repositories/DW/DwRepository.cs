@@ -4,7 +4,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SalesAnalysisETL.Application.DTOs.Transformation;
 using SalesAnalysisETL.Application.Repositories;
-using SalesAnalysisETL.Domain.Entities.DW.Dimensions;
 using SalesAnalysisETL.Domain.Entities.DW.Facts;
 
 namespace SalesAnalysisETL.Persistence.Repositories.DW;
@@ -29,18 +28,28 @@ public sealed class DwRepository : IDwRepository
 
         try
         {
-            await UpsertDatesAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Dates, cancellationToken);
-            await UpsertCustomersAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Customers, cancellationToken);
-            await UpsertProductsAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Products, cancellationToken);
-            await UpsertStatusesAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Statuses, cancellationToken);
+            await ClearWarehouseAsync(connection, (SqlTransaction)transaction, cancellationToken);
 
-            var customerKeys = await GetCustomerKeyMapAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Customers.Select(c => c.CustomerID), cancellationToken);
-            var productKeys = await GetProductKeyMapAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Products.Select(p => p.ProductID), cancellationToken);
-            var statusKeys = await GetStatusKeyMapAsync(connection, (SqlTransaction)transaction, transformedSnapshot.Statuses.Select(s => s.StatusName), cancellationToken);
+            await BulkInsertDatesAsync(connection, (SqlTransaction)transaction, transformedSnapshot, cancellationToken);
+            await BulkInsertCustomersAsync(connection, (SqlTransaction)transaction, transformedSnapshot, cancellationToken);
+            await BulkInsertProductsAsync(connection, (SqlTransaction)transaction, transformedSnapshot, cancellationToken);
+            await BulkInsertStatusesAsync(connection, (SqlTransaction)transaction, transformedSnapshot, cancellationToken);
 
-            await InsertFactsAsync(connection, (SqlTransaction)transaction, transformedSnapshot.SalesFacts, customerKeys, productKeys, statusKeys, cancellationToken);
+            var customerKeys = await GetCustomerKeyMapAsync(connection, (SqlTransaction)transaction, cancellationToken);
+            var productKeys = await GetProductKeyMapAsync(connection, (SqlTransaction)transaction, cancellationToken);
+            var statusKeys = await GetStatusKeyMapAsync(connection, (SqlTransaction)transaction, cancellationToken);
+
+            await BulkInsertFactsAsync(connection, (SqlTransaction)transaction, transformedSnapshot.SalesFacts, customerKeys, productKeys, statusKeys, cancellationToken);
 
             await transaction.CommitAsync(cancellationToken);
+
+            _logger.LogInformation(
+                "Carga FULL REFRESH completada en DW. Dates: {Dates}, Customers: {Customers}, Products: {Products}, Statuses: {Statuses}, Facts: {Facts}",
+                transformedSnapshot.Dates.Count,
+                transformedSnapshot.Customers.Count,
+                transformedSnapshot.Products.Count,
+                transformedSnapshot.Statuses.Count,
+                transformedSnapshot.SalesFacts.Count);
         }
         catch
         {
@@ -49,175 +58,218 @@ public sealed class DwRepository : IDwRepository
         }
     }
 
-    private static async Task UpsertDatesAsync(SqlConnection connection, SqlTransaction transaction, IReadOnlyCollection<DateDimensionEntity> dates, CancellationToken cancellationToken)
+    private static async Task ClearWarehouseAsync(SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
-        if (dates.Count == 0)
-        {
-            return;
-        }
+        const string sql = @"
+DELETE FROM FACT_Sales;
+DELETE FROM DIM_OrderStatus;
+DELETE FROM DIM_Product;
+DELETE FROM DIM_Customer;
+DELETE FROM DIM_Date;
 
-        foreach (var date in dates)
-        {
-            var sql = @"
-IF EXISTS (SELECT 1 FROM DIM_Date WHERE DateKey = @DateKey)
-BEGIN
-    UPDATE DIM_Date
-    SET FullDate = @FullDate,
-        [Year] = @Year,
-        Quarter = @Quarter,
-        QuarterName = @QuarterName,
-        [Month] = @Month,
-        MonthName = @MonthName,
-        [Week] = @Week,
-        [Day] = @Day,
-        DayOfWeekNum = @DayOfWeekNum,
-        DayOfWeekName = @DayOfWeekName,
-        IsWeekend = @IsWeekend
-    WHERE DateKey = @DateKey;
-END
-ELSE
-BEGIN
-    INSERT INTO DIM_Date (
-        DateKey, FullDate, [Year], Quarter, QuarterName, [Month], MonthName, [Week], [Day], DayOfWeekNum, DayOfWeekName, IsWeekend)
-    VALUES (
-        @DateKey, @FullDate, @Year, @Quarter, @QuarterName, @Month, @MonthName, @Week, @Day, @DayOfWeekNum, @DayOfWeekName, @IsWeekend);
-END";
+DBCC CHECKIDENT ('DIM_Customer', RESEED, 0);
+DBCC CHECKIDENT ('DIM_Product', RESEED, 0);
+DBCC CHECKIDENT ('DIM_OrderStatus', RESEED, 0);";
 
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@DateKey", date.DateKey);
-            command.Parameters.AddWithValue("@FullDate", date.FullDate.Date);
-            command.Parameters.AddWithValue("@Year", date.Year);
-            command.Parameters.AddWithValue("@Quarter", date.Quarter);
-            command.Parameters.AddWithValue("@QuarterName", date.QuarterName);
-            command.Parameters.AddWithValue("@Month", date.Month);
-            command.Parameters.AddWithValue("@MonthName", date.MonthName);
-            command.Parameters.AddWithValue("@Week", date.Week);
-            command.Parameters.AddWithValue("@Day", date.Day);
-            command.Parameters.AddWithValue("@DayOfWeekNum", date.DayOfWeekNum);
-            command.Parameters.AddWithValue("@DayOfWeekName", date.DayOfWeekName);
-            command.Parameters.AddWithValue("@IsWeekend", date.IsWeekend);
-            await command.ExecuteNonQueryAsync(cancellationToken);
-        }
+        await using var command = new SqlCommand(sql, connection, transaction)
+        {
+            CommandTimeout = 180
+        };
+
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task UpsertCustomersAsync(SqlConnection connection, SqlTransaction transaction, IReadOnlyCollection<CustomerDimensionEntity> customers, CancellationToken cancellationToken)
+    private static async Task BulkInsertDatesAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        TransformedSnapshotDto snapshot,
+        CancellationToken cancellationToken)
     {
-        if (customers.Count == 0)
+        if (snapshot.Dates.Count == 0)
         {
             return;
         }
 
-        const string sql = @"
-IF EXISTS (SELECT 1 FROM DIM_Customer WHERE CustomerID = @CustomerID)
-BEGIN
-    UPDATE DIM_Customer
-    SET FirstName = @FirstName,
-        LastName = @LastName,
-        FullName = @FullName,
-        Email = @Email,
-        Phone = @Phone,
-        City = @City,
-        Country = @Country,
-        LoadDate = GETDATE()
-    WHERE CustomerID = @CustomerID;
-END
-ELSE
-BEGIN
-    INSERT INTO DIM_Customer (CustomerID, FirstName, LastName, FullName, Email, Phone, City, Country)
-    VALUES (@CustomerID, @FirstName, @LastName, @FullName, @Email, @Phone, @City, @Country);
-END";
+        var table = new DataTable();
+        table.Columns.Add("DateKey", typeof(int));
+        table.Columns.Add("FullDate", typeof(DateTime));
+        table.Columns.Add("Year", typeof(int));
+        table.Columns.Add("Quarter", typeof(int));
+        table.Columns.Add("QuarterName", typeof(string));
+        table.Columns.Add("Month", typeof(int));
+        table.Columns.Add("MonthName", typeof(string));
+        table.Columns.Add("Week", typeof(int));
+        table.Columns.Add("Day", typeof(int));
+        table.Columns.Add("DayOfWeekNum", typeof(int));
+        table.Columns.Add("DayOfWeekName", typeof(string));
+        table.Columns.Add("IsWeekend", typeof(bool));
 
-        foreach (var customer in customers)
+        foreach (var d in snapshot.Dates.GroupBy(x => x.DateKey).Select(g => g.First()))
         {
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@CustomerID", customer.CustomerID);
-            command.Parameters.AddWithValue("@FirstName", customer.FirstName);
-            command.Parameters.AddWithValue("@LastName", customer.LastName);
-            command.Parameters.AddWithValue("@FullName", customer.FullName);
-            command.Parameters.AddWithValue("@Email", customer.Email);
-            command.Parameters.AddWithValue("@Phone", customer.Phone);
-            command.Parameters.AddWithValue("@City", customer.City);
-            command.Parameters.AddWithValue("@Country", customer.Country);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            table.Rows.Add(
+                d.DateKey,
+                d.FullDate,
+                d.Year,
+                d.Quarter,
+                Truncate(d.QuarterName, 10),
+                d.Month,
+                Truncate(d.MonthName, 20),
+                d.Week,
+                d.Day,
+                d.DayOfWeekNum,
+                Truncate(d.DayOfWeekName, 15),
+                d.IsWeekend);
         }
+
+        using var bulk = CreateBulkCopy(connection, transaction, "DIM_Date");
+        AddMappings(bulk,
+            "DateKey", "FullDate", "Year", "Quarter", "QuarterName", "Month", "MonthName", "Week", "Day", "DayOfWeekNum", "DayOfWeekName", "IsWeekend");
+
+        await bulk.WriteToServerAsync(table, cancellationToken);
     }
 
-    private static async Task UpsertProductsAsync(SqlConnection connection, SqlTransaction transaction, IReadOnlyCollection<ProductDimensionEntity> products, CancellationToken cancellationToken)
+    private async Task BulkInsertCustomersAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        TransformedSnapshotDto snapshot,
+        CancellationToken cancellationToken)
     {
-        if (products.Count == 0)
+        if (snapshot.Customers.Count == 0)
         {
             return;
         }
 
-        const string sql = @"
-IF EXISTS (SELECT 1 FROM DIM_Product WHERE ProductID = @ProductID)
-BEGIN
-    UPDATE DIM_Product
-    SET ProductName = @ProductName,
-        CategoryID = @CategoryID,
-        CategoryName = @CategoryName,
-        Price = @Price,
-        LoadDate = GETDATE()
-    WHERE ProductID = @ProductID;
-END
-ELSE
-BEGIN
-    INSERT INTO DIM_Product (ProductID, ProductName, CategoryID, CategoryName, Price)
-    VALUES (@ProductID, @ProductName, @CategoryID, @CategoryName, @Price);
-END";
+        var table = new DataTable();
+        table.Columns.Add("CustomerID", typeof(string));
+        table.Columns.Add("FirstName", typeof(string));
+        table.Columns.Add("LastName", typeof(string));
+        table.Columns.Add("FullName", typeof(string));
+        table.Columns.Add("Email", typeof(string));
+        table.Columns.Add("Phone", typeof(string));
+        table.Columns.Add("City", typeof(string));
+        table.Columns.Add("Country", typeof(string));
 
-        foreach (var product in products)
+        var truncatedCount = 0;
+
+        foreach (var c in snapshot.Customers.GroupBy(x => x.CustomerID, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
         {
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@ProductID", product.ProductID);
-            command.Parameters.AddWithValue("@ProductName", product.ProductName);
-            command.Parameters.AddWithValue("@CategoryID", product.CategoryID);
-            command.Parameters.AddWithValue("@CategoryName", product.CategoryName);
-            command.Parameters.AddWithValue("@Price", product.Price);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            var customerId = Truncate(c.CustomerID, 20, ref truncatedCount);
+            var firstName = Truncate(c.FirstName, 50, ref truncatedCount);
+            var lastName = Truncate(c.LastName, 50, ref truncatedCount);
+            var fullName = Truncate(c.FullName, 105, ref truncatedCount);
+            var email = Truncate(c.Email, 100, ref truncatedCount);
+            var phone = Truncate(c.Phone, 30, ref truncatedCount);
+            var city = Truncate(c.City, 50, ref truncatedCount);
+            var country = Truncate(c.Country, 150, ref truncatedCount);
+
+            table.Rows.Add(customerId, firstName, lastName, fullName, email, phone, city, country);
         }
+
+        if (truncatedCount > 0)
+        {
+            _logger.LogWarning("Se truncaron {TruncatedCount} valores de texto al cargar DIM_Customer para cumplir longitudes del esquema DW.", truncatedCount);
+        }
+
+        using var bulk = CreateBulkCopy(connection, transaction, "DIM_Customer");
+        AddMappings(bulk,
+            "CustomerID", "FirstName", "LastName", "FullName", "Email", "Phone", "City", "Country");
+
+        await bulk.WriteToServerAsync(table, cancellationToken);
     }
 
-    private static async Task UpsertStatusesAsync(SqlConnection connection, SqlTransaction transaction, IReadOnlyCollection<OrderStatusDimensionEntity> statuses, CancellationToken cancellationToken)
+    private async Task BulkInsertProductsAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        TransformedSnapshotDto snapshot,
+        CancellationToken cancellationToken)
     {
-        if (statuses.Count == 0)
+        if (snapshot.Products.Count == 0)
         {
             return;
         }
 
-        const string sql = @"
-IF NOT EXISTS (SELECT 1 FROM DIM_OrderStatus WHERE StatusName = @StatusName)
-BEGIN
-    INSERT INTO DIM_OrderStatus (StatusName)
-    VALUES (@StatusName);
-END";
+        var table = new DataTable();
+        table.Columns.Add("ProductID", typeof(int));
+        table.Columns.Add("ProductName", typeof(string));
+        table.Columns.Add("CategoryID", typeof(int));
+        table.Columns.Add("CategoryName", typeof(string));
+        table.Columns.Add("Price", typeof(decimal));
 
-        foreach (var status in statuses)
+        var truncatedCount = 0;
+
+        foreach (var p in snapshot.Products.GroupBy(x => x.ProductID).Select(g => g.First()))
         {
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@StatusName", status.StatusName);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            table.Rows.Add(
+                p.ProductID,
+                Truncate(p.ProductName, 100, ref truncatedCount),
+                p.CategoryID,
+                Truncate(p.CategoryName, 50, ref truncatedCount),
+                p.Price);
         }
+
+        if (truncatedCount > 0)
+        {
+            _logger.LogWarning("Se truncaron {TruncatedCount} valores de texto al cargar DIM_Product para cumplir longitudes del esquema DW.", truncatedCount);
+        }
+
+        using var bulk = CreateBulkCopy(connection, transaction, "DIM_Product");
+        AddMappings(bulk,
+            "ProductID", "ProductName", "CategoryID", "CategoryName", "Price");
+
+        await bulk.WriteToServerAsync(table, cancellationToken);
+    }
+
+    private async Task BulkInsertStatusesAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        TransformedSnapshotDto snapshot,
+        CancellationToken cancellationToken)
+    {
+        if (snapshot.Statuses.Count == 0)
+        {
+            return;
+        }
+
+        var table = new DataTable();
+        table.Columns.Add("StatusName", typeof(string));
+
+        var truncatedCount = 0;
+
+        foreach (var s in snapshot.Statuses.GroupBy(x => x.StatusName, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
+        {
+            table.Rows.Add(Truncate(s.StatusName, 30, ref truncatedCount));
+        }
+
+        if (truncatedCount > 0)
+        {
+            _logger.LogWarning("Se truncaron {TruncatedCount} valores de texto al cargar DIM_OrderStatus para cumplir longitudes del esquema DW.", truncatedCount);
+        }
+
+        using var bulk = CreateBulkCopy(connection, transaction, "DIM_OrderStatus");
+        AddMappings(bulk,
+            "StatusName");
+
+        await bulk.WriteToServerAsync(table, cancellationToken);
     }
 
     private static async Task<Dictionary<string, int>> GetCustomerKeyMapAsync(
         SqlConnection connection,
         SqlTransaction transaction,
-        IEnumerable<string> customerIds,
         CancellationToken cancellationToken)
     {
-        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var id in customerIds.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            const string sql = "SELECT TOP 1 CustomerKey FROM DIM_Customer WHERE CustomerID = @CustomerID ORDER BY CustomerKey DESC;";
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@CustomerID", id);
+        const string sql = "SELECT CustomerID, CustomerKey FROM DIM_Customer;";
 
-            var result = await command.ExecuteScalarAsync(cancellationToken);
-            if (result is not null and not DBNull)
-            {
-                map[id] = Convert.ToInt32(result);
-            }
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        await using var command = new SqlCommand(sql, connection, transaction)
+        {
+            CommandTimeout = 120
+        };
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            map[reader.GetString(0)] = reader.GetInt32(1);
         }
 
         return map;
@@ -226,21 +278,21 @@ END";
     private static async Task<Dictionary<int, int>> GetProductKeyMapAsync(
         SqlConnection connection,
         SqlTransaction transaction,
-        IEnumerable<int> productIds,
         CancellationToken cancellationToken)
     {
-        var map = new Dictionary<int, int>();
-        foreach (var id in productIds.Distinct())
-        {
-            const string sql = "SELECT TOP 1 ProductKey FROM DIM_Product WHERE ProductID = @ProductID ORDER BY ProductKey DESC;";
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@ProductID", id);
+        const string sql = "SELECT ProductID, ProductKey FROM DIM_Product;";
 
-            var result = await command.ExecuteScalarAsync(cancellationToken);
-            if (result is not null and not DBNull)
-            {
-                map[id] = Convert.ToInt32(result);
-            }
+        var map = new Dictionary<int, int>();
+
+        await using var command = new SqlCommand(sql, connection, transaction)
+        {
+            CommandTimeout = 120
+        };
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            map[reader.GetInt32(0)] = reader.GetInt32(1);
         }
 
         return map;
@@ -249,27 +301,27 @@ END";
     private static async Task<Dictionary<string, int>> GetStatusKeyMapAsync(
         SqlConnection connection,
         SqlTransaction transaction,
-        IEnumerable<string> statuses,
         CancellationToken cancellationToken)
     {
-        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var status in statuses.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            const string sql = "SELECT TOP 1 StatusKey FROM DIM_OrderStatus WHERE StatusName = @StatusName;";
-            await using var command = new SqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("@StatusName", status);
+        const string sql = "SELECT StatusName, StatusKey FROM DIM_OrderStatus;";
 
-            var result = await command.ExecuteScalarAsync(cancellationToken);
-            if (result is not null and not DBNull)
-            {
-                map[status] = Convert.ToInt32(result);
-            }
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        await using var command = new SqlCommand(sql, connection, transaction)
+        {
+            CommandTimeout = 120
+        };
+
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            map[reader.GetString(0)] = reader.GetInt32(1);
         }
 
         return map;
     }
 
-    private async Task InsertFactsAsync(
+    private async Task BulkInsertFactsAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         IReadOnlyCollection<SalesFactEntity> facts,
@@ -283,34 +335,30 @@ END";
             return;
         }
 
-        var stagedFacts = new DataTable();
-        stagedFacts.Columns.Add("DateKey", typeof(int));
-        stagedFacts.Columns.Add("CustomerKey", typeof(int));
-        stagedFacts.Columns.Add("ProductKey", typeof(int));
-        stagedFacts.Columns.Add("StatusKey", typeof(int));
-        stagedFacts.Columns.Add("OrderID", typeof(int));
-        stagedFacts.Columns.Add("Quantity", typeof(int));
-        stagedFacts.Columns.Add("UnitPrice", typeof(decimal));
-        stagedFacts.Columns.Add("TotalPrice", typeof(decimal));
-        stagedFacts.Columns.Add("Discount", typeof(decimal));
+        var table = new DataTable();
+        table.Columns.Add("DateKey", typeof(int));
+        table.Columns.Add("CustomerKey", typeof(int));
+        table.Columns.Add("ProductKey", typeof(int));
+        table.Columns.Add("StatusKey", typeof(int));
+        table.Columns.Add("OrderID", typeof(int));
+        table.Columns.Add("Quantity", typeof(int));
+        table.Columns.Add("UnitPrice", typeof(decimal));
+        table.Columns.Add("TotalPrice", typeof(decimal));
+        table.Columns.Add("Discount", typeof(decimal));
 
-        var distinctFacts = facts
-            .GroupBy(f => (f.OrderID, f.ProductID))
-            .Select(g => g.First());
+        var skipped = 0;
 
-        var skippedFacts = 0;
-
-        foreach (var fact in distinctFacts)
+        foreach (var fact in facts.GroupBy(f => (f.OrderID, f.ProductID)).Select(g => g.First()))
         {
             if (!customerKeys.TryGetValue(fact.CustomerID, out var customerKey) ||
                 !productKeys.TryGetValue(fact.ProductID, out var productKey) ||
                 !statusKeys.TryGetValue(fact.StatusName, out var statusKey))
             {
-                skippedFacts++;
+                skipped++;
                 continue;
             }
 
-            stagedFacts.Rows.Add(
+            table.Rows.Add(
                 fact.DateKey,
                 customerKey,
                 productKey,
@@ -322,69 +370,54 @@ END";
                 fact.Discount);
         }
 
-        if (stagedFacts.Rows.Count == 0)
+        if (table.Rows.Count == 0)
         {
-            _logger.LogWarning("No se pudieron insertar hechos. Registros omitidos por claves faltantes: {SkippedFacts}", skippedFacts);
+            _logger.LogWarning("No se insertaron hechos. Registros omitidos por claves faltantes: {SkippedFacts}", skipped);
             return;
         }
 
-        const string createStageSql = @"
-CREATE TABLE #FactSalesStage (
-    DateKey INT NOT NULL,
-    CustomerKey INT NOT NULL,
-    ProductKey INT NOT NULL,
-    StatusKey INT NOT NULL,
-    OrderID INT NOT NULL,
-    Quantity INT NULL,
-    UnitPrice DECIMAL(10,2) NULL,
-    TotalPrice DECIMAL(10,2) NULL,
-    Discount DECIMAL(10,2) NULL
-);";
+        using var bulk = CreateBulkCopy(connection, transaction, "FACT_Sales");
+        AddMappings(bulk,
+            "DateKey", "CustomerKey", "ProductKey", "StatusKey", "OrderID", "Quantity", "UnitPrice", "TotalPrice", "Discount");
 
-        await using (var createStage = new SqlCommand(createStageSql, connection, transaction))
+        await bulk.WriteToServerAsync(table, cancellationToken);
+
+        _logger.LogInformation("Filas insertadas en FACT_Sales: {InsertedRows}. Filas omitidas: {SkippedRows}", table.Rows.Count, skipped);
+    }
+
+    private static SqlBulkCopy CreateBulkCopy(SqlConnection connection, SqlTransaction transaction, string destinationTable)
+        => new(connection, SqlBulkCopyOptions.CheckConstraints, transaction)
         {
-            await createStage.ExecuteNonQueryAsync(cancellationToken);
+            DestinationTableName = destinationTable,
+            BulkCopyTimeout = 180
+        };
+
+    private static void AddMappings(SqlBulkCopy bulk, params string[] columns)
+    {
+        foreach (var column in columns)
+        {
+            bulk.ColumnMappings.Add(column, column);
+        }
+    }
+
+    private static string Truncate(string? value, int maxLength)
+        => string.IsNullOrEmpty(value)
+            ? string.Empty
+            : (value.Length <= maxLength ? value : value[..maxLength]);
+
+    private static string Truncate(string? value, int maxLength, ref int truncatedCount)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
         }
 
-        using (var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction))
+        if (value.Length <= maxLength)
         {
-            bulk.DestinationTableName = "#FactSalesStage";
-            await bulk.WriteToServerAsync(stagedFacts, cancellationToken);
+            return value;
         }
 
-        const string insertFactSql = @"
-INSERT INTO FACT_Sales (
-    DateKey,
-    CustomerKey,
-    ProductKey,
-    StatusKey,
-    OrderID,
-    Quantity,
-    UnitPrice,
-    TotalPrice,
-    Discount)
-SELECT
-    s.DateKey,
-    s.CustomerKey,
-    s.ProductKey,
-    s.StatusKey,
-    s.OrderID,
-    s.Quantity,
-    s.UnitPrice,
-    s.TotalPrice,
-    s.Discount
-FROM #FactSalesStage s
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM FACT_Sales f
-    WHERE f.OrderID = s.OrderID
-      AND f.ProductKey = s.ProductKey
-);";
-
-        await using (var insertFact = new SqlCommand(insertFactSql, connection, transaction))
-        {
-            var inserted = await insertFact.ExecuteNonQueryAsync(cancellationToken);
-            _logger.LogInformation("Filas insertadas en FACT_Sales: {InsertedRows}. Filas omitidas: {SkippedRows}", inserted, skippedFacts);
-        }
+        truncatedCount++;
+        return value[..maxLength];
     }
 }

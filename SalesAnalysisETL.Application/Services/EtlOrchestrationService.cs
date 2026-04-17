@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using SalesAnalysisETL.Application.Interfaces;
 
@@ -26,10 +27,27 @@ public sealed class EtlOrchestrationService : IEtlOrchestrationService
     {
         _logger.LogInformation("Inicio del flujo ETL completo (Extract, Transform, Load).");
 
-        var extractionSnapshot = await _extractionService.ExtractAsync(cancellationToken);
-        var transformedSnapshot = await _transformationService.TransformAsync(extractionSnapshot, cancellationToken);
-        await _loadService.LoadAsync(transformedSnapshot, cancellationToken);
+        var total = Stopwatch.StartNew();
 
-        _logger.LogInformation("Flujo ETL completo finalizado correctamente en {UtcNow}.", DateTime.UtcNow);
+        var extractionWatch = Stopwatch.StartNew();
+        var extractionSnapshot = await _extractionService.ExtractAsync(cancellationToken);
+        extractionWatch.Stop();
+
+        var transformationWatch = Stopwatch.StartNew();
+        var transformedSnapshot = await _transformationService.TransformAsync(extractionSnapshot, cancellationToken);
+        transformationWatch.Stop();
+
+        var loadWatch = Stopwatch.StartNew();
+        await _loadService.LoadAsync(transformedSnapshot, cancellationToken);
+        loadWatch.Stop();
+
+        total.Stop();
+
+        _logger.LogInformation(
+            "Flujo ETL finalizado correctamente. Extract: {ExtractMs} ms, Transform: {TransformMs} ms, Load: {LoadMs} ms, Total: {TotalMs} ms",
+            extractionWatch.ElapsedMilliseconds,
+            transformationWatch.ElapsedMilliseconds,
+            loadWatch.ElapsedMilliseconds,
+            total.ElapsedMilliseconds);
     }
 }
