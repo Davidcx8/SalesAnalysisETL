@@ -361,3 +361,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# User-specific appsettings (contains local paths and connection strings)
+appsettings.Development.json
+appsettings.Local.json
